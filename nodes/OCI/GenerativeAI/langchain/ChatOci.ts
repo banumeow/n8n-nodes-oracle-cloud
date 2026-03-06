@@ -274,9 +274,26 @@ export class ChatOciGenerativeAi extends BaseChatModel {
 		let genericTools: model.ToolDefinition[] = []
 		let cohereTools: model.CohereTool[] = []
 
+		// OCI/OpenAI-compatible models require each tool's `parameters` to be a JSON Schema object
+		// with root `type: "object"`. Some tools (or wrappers created by upstream agent frameworks)
+		// may not expose a schema, which would otherwise become `null`/`None` and cause
+		// `invalid_function_parameters`.
+		const ensureObjectSchema = (schema: unknown): Record<string, any> => {
+			const jsonSchema = toJsonSchema(schema as any) as any;
+			if (!jsonSchema || typeof jsonSchema !== 'object' || jsonSchema.type !== 'object') {
+				return {
+					type: 'object',
+					properties: {},
+					required: [],
+					additionalProperties: false,
+				};
+			}
+			return jsonSchema;
+		};
+
 		if (this.model.startsWith('cohere')) {
 			cohereTools = tools.map((tool) => {
-				const jsonSchema: JsonSchema7Type = toJsonSchema(tool.schema);
+				const jsonSchema: JsonSchema7Type = ensureObjectSchema((tool as any).schema);
 				return {
 					name: tool.name,
 					description: tool.description,
@@ -288,7 +305,7 @@ export class ChatOciGenerativeAi extends BaseChatModel {
 				return {
 					name: tool.name,
 					description: tool.description,
-					parameters: toJsonSchema(tool.schema),
+					parameters: ensureObjectSchema((tool as any).schema),
 					type: 'FUNCTION'
 				} as model.FunctionDefinition
 			})

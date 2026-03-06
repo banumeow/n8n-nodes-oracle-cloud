@@ -1,4 +1,4 @@
- 
+
 import type { Embeddings } from '@langchain/core/embeddings';
 import {
 	type INodeTypeDescription,
@@ -11,11 +11,13 @@ import {
 	INodeExecutionData,
 	assertParamIsBoolean,
 	assertParamIsNumber,
+	NodeOperationError,
 } from 'n8n-workflow';
 import oracledb from 'oracledb';
-import { DynamicTool } from 'langchain/tools';
+import { DynamicStructuredTool } from '@langchain/core/tools';
 import type { VectorStore } from '@langchain/core/vectorstores';
 import type { BaseDocumentCompressor } from '@langchain/core/retrievers/document_compressors';
+import { z } from 'zod';
 
 import { logWrapper, logAiEvent } from '../logWrapper';
 import { OracleDbVectorStore, DistanceStrategy } from './langchain/OracleDbVectorStore';
@@ -47,7 +49,7 @@ function getMetadataFiltersValues(
 	return undefined;
 }
 
-async function handleRetrieveAsToolExecuteOperation<T extends VectorStore = VectorStore>(
+async function handleRetrieveAsToolExecuteOperation(
 	context: IExecuteFunctions,
 	// args: VectorStoreNodeConstructorArgs<T>,
 	vectorStore: VectorStore,
@@ -59,10 +61,20 @@ async function handleRetrieveAsToolExecuteOperation<T extends VectorStore = Vect
 	// Get the search parameters - query from input data, others from node parameters
 	const inputData = context.getInputData();
 	const item = inputData[itemIndex];
-	const query = typeof item.json.input === 'string' ? item.json.input : undefined;
+	// n8n changed the expected field name from `input` to `chatInput`.
+	// Keep backwards compatibility with older payloads.
+	const query =
+		typeof item.json.chatInput === 'string'
+			? item.json.chatInput
+			: typeof item.json.input === 'string'
+				? item.json.input
+				: undefined;
 
-	if (!query || typeof query !== 'string') {
-		throw new Error('Input data must contain a "input" field with the search query');
+	if (!query) {
+		throw new NodeOperationError(
+			context.getNode(),
+			'Input data must contain a "chatInput" (or legacy "input") field with the search query',
+		);
 	}
 
 	const topK = context.getNodeParameter('topK', itemIndex, 4);
@@ -108,7 +120,7 @@ async function handleRetrieveAsToolExecuteOperation<T extends VectorStore = Vect
 		} else {
 			return {
 				type: 'text',
-				pageContent: JSON.stringify({ pageContent: doc.pageContent }),
+				text: JSON.stringify({ pageContent: doc.pageContent }),
 			};
 		}
 	});
@@ -126,7 +138,7 @@ async function handleRetrieveAsToolExecuteOperation<T extends VectorStore = Vect
 			},
 		},
 	];
-	
+
 }
 
 
@@ -262,11 +274,31 @@ export class VectorStoreOracleTool implements INodeType {
 			0,
 		)) as Embeddings;
 
-		// Create a Dynamic Tool that wraps vector store search functionality
-		const vectorStoreTool = new DynamicTool({
+		// Keep schema typing shallow to avoid TS2589 (excessively deep type instantiation)
+		// when LangChain's DynamicStructuredTool infers from complex Zod types.
+		const toolSchema: z.ZodTypeAny = z
+			.object({
+				input: z.string().describe('The search query to use for similarity search'),
+			})
+			.strict();
+
+		// Create a Structured Tool so OCI/OpenAI tool calling receives a valid JSON schema
+		// (function.parameters must be a JSON Schema with root type: "object").
+		// NOTE: We intentionally avoid deep generic inference here (TS2589) by
+		// constructing/casting the tool as `any`. This keeps compilation stable
+		// while still providing a runtime Zod schema that can be converted to JSON Schema.
+		const vectorStoreTool: any = new (DynamicStructuredTool as any)({
 			name: toolName,
 			description: toolDescription,
-			func: async (input) => {
+			schema: toolSchema,
+			func: async (toolInput: unknown): Promise<any> => {
+				// Backwards-compat: if some caller passes a raw string (older/unstructured behavior),
+				// treat it as the query input.
+				const input =
+					typeof toolInput === 'string'
+						? toolInput
+						: (toolInput as { input: string }).input;
+
 				const vectorStore = new OracleDbVectorStore({
 					client: dbClient,
 					tableName,
@@ -301,7 +333,7 @@ export class VectorStoreOracleTool implements INodeType {
 		});
 
 		return {
-			response: logWrapper(vectorStoreTool, this)
+			response: logWrapper(vectorStoreTool as any, this) as any,
 		}
 	}
 
@@ -321,31 +353,29 @@ export class VectorStoreOracleTool implements INodeType {
 			password: credentials.password as string,
 			connectString,
 		})
-		
-		
+
+
 		const items = this.getInputData(0);
-			const resultData = [];
+		const resultData = [];
 
-			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
-				const tableName = this.getNodeParameter('tableName', itemIndex) as string;
-				const distanceStrategy = this.getNodeParameter('distanceStrategy', itemIndex) as DistanceStrategy;
-				const vectorStore = new OracleDbVectorStore({
-					client: dbClient,
-					tableName,
-					embeddings: embeddings,
-					distanceStrategy
-				})
-				const docs = await handleRetrieveAsToolExecuteOperation(
-					this,
-					vectorStore, // args,
-					embeddings,
-					itemIndex,
-				);
-				resultData.push(...docs);
-			}
+		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+			const tableName = this.getNodeParameter('tableName', itemIndex) as string;
+			const distanceStrategy = this.getNodeParameter('distanceStrategy', itemIndex) as DistanceStrategy;
+			const vectorStore = new OracleDbVectorStore({
+				client: dbClient,
+				tableName,
+				embeddings: embeddings,
+				distanceStrategy
+			})
+			const docs = await handleRetrieveAsToolExecuteOperation(
+				this,
+				vectorStore, // args,
+				embeddings,
+				itemIndex,
+			);
+			resultData.push(...docs);
+		}
 
-			return [resultData];
+		return [resultData];
 	}
 }
-
-

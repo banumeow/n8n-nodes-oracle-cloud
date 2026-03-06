@@ -33,4 +33,4 @@ Follow the [installation guide](https://docs.n8n.io/integrations/community-nodes
 
 ## Contribute
 
-- [Github Repo](https://github.com/oracle-community-creator/n8n-nodes-oracle-cloud)
+- [Github Repo](https://github.com/banumeow/n8n-nodes-oracle-cloud)
